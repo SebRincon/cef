@@ -260,9 +260,10 @@ class CefRenderWidgetHostViewOSR
   void OnPaint(const gfx::Rect& damage_rect,
                const gfx::Size& pixel_size,
                const void* pixels);
-  void OnAcceleratedPaint(const gfx::Rect& damage_rect,
+  bool OnAcceleratedPaint(const gfx::Rect& damage_rect,
                           const gfx::Size& pixel_size,
-                          const CefAcceleratedPaintInfo& info);
+                          const CefAcceleratedPaintInfo& info,
+                          CefRefPtr<CefAcceleratedFrame> frame);
 
   void OnBeginFame(base::TimeTicks frame_time);
 

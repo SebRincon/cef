@@ -1637,15 +1637,16 @@ void CefRenderWidgetHostViewOSR::OnPaint(const gfx::Rect& damage_rect,
   }
 }
 
-void CefRenderWidgetHostViewOSR::OnAcceleratedPaint(
+bool CefRenderWidgetHostViewOSR::OnAcceleratedPaint(
     const gfx::Rect& damage_rect,
     const gfx::Size& pixel_size,
-    const CefAcceleratedPaintInfo& info) {
+    const CefAcceleratedPaintInfo& info,
+    CefRefPtr<CefAcceleratedFrame> frame) {
   TRACE_EVENT0("cef", "CefRenderWidgetHostViewOSR::OnAcceleratedPaint");
 
   // Workaround for https://github.com/chromiumembedded/cef/issues/2817
   if (!is_showing_) {
-    return;
+    return false;
   }
 
   CefRefPtr<CefRenderHandler> handler =
@@ -1659,9 +1660,13 @@ void CefRenderWidgetHostViewOSR::OnAcceleratedPaint(
   rcList.emplace_back(rect_in_pixels.x(), rect_in_pixels.y(),
                       rect_in_pixels.width(), rect_in_pixels.height());
 
-  handler->OnAcceleratedPaint(browser_impl_.get(),
-                              IsPopupWidget() ? PET_POPUP : PET_VIEW, rcList,
-                              info);
+  const auto type = IsPopupWidget() ? PET_POPUP : PET_VIEW;
+  const bool accepted =
+      frame && handler->OnAcceleratedFrame(browser_impl_.get(), type, rcList,
+                                           info, frame);
+  if (!accepted) {
+    handler->OnAcceleratedPaint(browser_impl_.get(), type, rcList, info);
+  }
 
   // Release the resize hold when we reach the desired size.
   if (hold_resize_) {
@@ -1672,6 +1677,8 @@ void CefRenderWidgetHostViewOSR::OnAcceleratedPaint(
       ReleaseResizeHold();
     }
   }
+
+  return accepted;
 }
 
 ui::Layer* CefRenderWidgetHostViewOSR::GetRootLayer() const {

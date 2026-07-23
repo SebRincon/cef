@@ -4,12 +4,50 @@
 
 #include "cef/libcef/browser/osr/video_consumer_osr.h"
 
+#include <atomic>
+#include <type_traits>
+#include <utility>
+
 #include "base/functional/bind.h"
+#include "base/location.h"
+#include "base/memory/ref_counted.h"
+#include "base/task/sequenced_task_runner.h"
+#include "cef/libcef/browser/osr/accelerated_frame_lease_state.h"
 #include "cef/libcef/browser/osr/render_widget_host_view_osr.h"
 #include "media/base/video_frame_metadata.h"
 #include "media/capture/mojom/video_capture_buffer.mojom.h"
 #include "media/capture/mojom/video_capture_types.mojom.h"
 #include "ui/gfx/skbitmap_operations.h"
+
+class CefAcceleratedFrameLeaseAdmission
+    : public base::RefCountedThreadSafe<CefAcceleratedFrameLeaseAdmission> {
+ public:
+  static constexpr int kMaximumOutstandingFrames = 3;
+
+  CefAcceleratedFrameLeaseAdmission()
+      : state_(kMaximumOutstandingFrames) {}
+
+  bool TryAcquire() { return state_.TryAcquire(); }
+
+  // Do not name this Release(). That would hide
+  // base::RefCountedThreadSafe::Release() and cause scoped_refptr destruction
+  // to release a frame slot instead of this object's reference count.
+  void ReleaseLeaseSlot() { CHECK(state_.Release()); }
+
+  void StopAccepting() { state_.StopAccepting(); }
+
+ private:
+  friend class base::RefCountedThreadSafe<CefAcceleratedFrameLeaseAdmission>;
+  ~CefAcceleratedFrameLeaseAdmission() = default;
+
+  CefAcceleratedFrameLeaseAdmissionState state_;
+};
+
+using CefAcceleratedFrameLeaseAdmissionRefCountBase =
+    base::RefCountedThreadSafe<CefAcceleratedFrameLeaseAdmission>;
+static_assert(std::is_same_v<
+              decltype(&CefAcceleratedFrameLeaseAdmission::Release),
+              void (CefAcceleratedFrameLeaseAdmissionRefCountBase::*)() const>);
 
 namespace {
 
@@ -26,13 +64,99 @@ class ScopedVideoFrameDone {
   mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks> callbacks_;
 };
 
+void ReleaseVideoFrameOnSequence(
+    media::mojom::VideoBufferHandlePtr data,
+    mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+        callbacks,
+    scoped_refptr<CefAcceleratedFrameLeaseAdmission> admission) {
+  // Keep the cloned platform handle alive until the pool release notification
+  // has been sent. Closing the pipe also releases the self-owned Viz receiver,
+  // but call Done() explicitly so normal completion is observable.
+  mojo::Remote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks> remote(
+      std::move(callbacks));
+  remote->Done();
+  admission->ReleaseLeaseSlot();
+}
+
+class VideoFrameReleaser {
+ public:
+  VideoFrameReleaser(
+      scoped_refptr<base::SequencedTaskRunner> task_runner,
+      media::mojom::VideoBufferHandlePtr data,
+      mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+          callbacks,
+      scoped_refptr<CefAcceleratedFrameLeaseAdmission> admission)
+      : task_runner_(std::move(task_runner)),
+        data_(std::move(data)),
+        callbacks_(std::move(callbacks)),
+        admission_(std::move(admission)) {}
+
+  VideoFrameReleaser(VideoFrameReleaser&&) = default;
+  VideoFrameReleaser& operator=(VideoFrameReleaser&&) = default;
+
+  void Run() && {
+    if (task_runner_->RunsTasksInCurrentSequence()) {
+      ReleaseVideoFrameOnSequence(std::move(data_), std::move(callbacks_),
+                                  std::move(admission_));
+      return;
+    }
+
+    auto admission = admission_;
+    if (!task_runner_->PostTask(
+            FROM_HERE,
+            base::BindOnce(&ReleaseVideoFrameOnSequence, std::move(data_),
+                           std::move(callbacks_), std::move(admission_)))) {
+      // The pending remote closes when the rejected task is destroyed, which
+      // releases Viz's self-owned delivery receiver.
+      admission->ReleaseLeaseSlot();
+    }
+  }
+
+ private:
+  scoped_refptr<base::SequencedTaskRunner> task_runner_;
+  media::mojom::VideoBufferHandlePtr data_;
+  mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+      callbacks_;
+  scoped_refptr<CefAcceleratedFrameLeaseAdmission> admission_;
+};
+
+class CefAcceleratedFrameImpl final : public CefAcceleratedFrame {
+ public:
+  CefAcceleratedFrameImpl(
+      uint64_t frame_id,
+      media::mojom::VideoBufferHandlePtr data,
+      mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
+          callbacks,
+      scoped_refptr<CefAcceleratedFrameLeaseAdmission> admission)
+      : frame_id_(frame_id),
+        state_(VideoFrameReleaser(
+            base::SequencedTaskRunner::GetCurrentDefault(), std::move(data),
+            std::move(callbacks), std::move(admission))) {}
+
+  uint64_t GetFrameId() override { return frame_id_; }
+
+  void ReleaseFrame() override { state_.Release(); }
+
+ private:
+  ~CefAcceleratedFrameImpl() override { state_.Release(); }
+
+  const uint64_t frame_id_;
+  CefAcceleratedFrameLeaseState<VideoFrameReleaser> state_;
+
+  IMPLEMENT_REFCOUNTING(CefAcceleratedFrameImpl);
+};
+
+std::atomic<uint64_t> g_next_accelerated_frame_id{1};
+
 }  // namespace
 
 CefVideoConsumerOSR::CefVideoConsumerOSR(CefRenderWidgetHostViewOSR* view,
                                          bool use_shared_texture)
     : use_shared_texture_(use_shared_texture),
       view_(view),
-      video_capturer_(view->CreateVideoCapturer()) {
+      video_capturer_(view->CreateVideoCapturer()),
+      frame_lease_admission_(
+          base::MakeRefCounted<CefAcceleratedFrameLeaseAdmission>()) {
   video_capturer_->SetFormat(media::PIXEL_FORMAT_ARGB);
   video_capturer_->SetAnimationFpsLockIn(false, 0.0);
 
@@ -45,7 +169,9 @@ CefVideoConsumerOSR::CefVideoConsumerOSR(CefRenderWidgetHostViewOSR* view,
   SetActive(true);
 }
 
-CefVideoConsumerOSR::~CefVideoConsumerOSR() = default;
+CefVideoConsumerOSR::~CefVideoConsumerOSR() {
+  frame_lease_admission_->StopAccepting();
+}
 
 void CefVideoConsumerOSR::SetActive(bool active) {
   capturer_active_ = active;
@@ -137,8 +263,6 @@ void CefVideoConsumerOSR::OnFrameCaptured(
     const gfx::Rect& content_rect,
     mojo::PendingRemote<viz::mojom::FrameSinkVideoConsumerFrameCallbacks>
         callbacks) {
-  ScopedVideoFrameDone scoped_done(std::move(callbacks));
-
   media::VideoFrameMetadata metadata = info->metadata;
   gfx::Rect damage_rect;
 
@@ -211,6 +335,23 @@ void CefVideoConsumerOSR::OnFrameCaptured(
       extra.source_size = {size.width(), size.height()};
     }
 
+    const auto deliver_frame = [&](const CefAcceleratedPaintInfo& paint_info) {
+      if (!frame_lease_admission_->TryAcquire()) {
+        ScopedVideoFrameDone scoped_done(std::move(callbacks));
+        view_->OnAcceleratedPaint(damage_rect, info->coded_size, paint_info,
+                                  nullptr);
+        return;
+      }
+
+      CefRefPtr<CefAcceleratedFrame> frame = new CefAcceleratedFrameImpl(
+          g_next_accelerated_frame_id.fetch_add(1, std::memory_order_relaxed),
+          std::move(data), std::move(callbacks), frame_lease_admission_);
+      if (!view_->OnAcceleratedPaint(damage_rect, info->coded_size, paint_info,
+                                     frame)) {
+        frame->ReleaseFrame();
+      }
+    };
+
 #if BUILDFLAG(IS_WIN)
     auto& gmb_handle = data->get_gpu_memory_buffer_handle();
     cef_accelerated_paint_info_t paint_info = {
@@ -218,7 +359,7 @@ void CefVideoConsumerOSR::OnFrameCaptured(
     paint_info.extra = extra;
     paint_info.shared_texture_handle = gmb_handle.dxgi_handle().buffer_handle();
     paint_info.format = pixel_format;
-    view_->OnAcceleratedPaint(damage_rect, info->coded_size, paint_info);
+    deliver_frame(paint_info);
 #elif BUILDFLAG(IS_APPLE)
     auto& gmb_handle = data->get_gpu_memory_buffer_handle();
     cef_accelerated_paint_info_t paint_info = {
@@ -226,7 +367,7 @@ void CefVideoConsumerOSR::OnFrameCaptured(
     paint_info.extra = extra;
     paint_info.shared_texture_io_surface = gmb_handle.io_surface().get();
     paint_info.format = pixel_format;
-    view_->OnAcceleratedPaint(damage_rect, info->coded_size, paint_info);
+    deliver_frame(paint_info);
 #elif BUILDFLAG(IS_LINUX)
     auto& gmb_handle = data->get_gpu_memory_buffer_handle();
     auto& native_pixmap = gmb_handle.native_pixmap_handle();
@@ -248,12 +389,13 @@ void CefVideoConsumerOSR::OnFrameCaptured(
       cef_plane.fd = plane.fd.get();
       paint_info.planes[cef_plain_index++] = cef_plane;
     }
-    view_->OnAcceleratedPaint(damage_rect, info->coded_size, paint_info);
+    deliver_frame(paint_info);
 #endif
     return;
   }
 
   // If it is CPU bitmap OSR.
+  ScopedVideoFrameDone scoped_done(std::move(callbacks));
   if (info->pixel_format != media::PIXEL_FORMAT_ARGB) {
     DLOG(ERROR) << "Unsupported pixel format " << info->pixel_format;
     return;

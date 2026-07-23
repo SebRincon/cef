@@ -45,6 +45,33 @@
 #include "include/cef_browser.h"
 #include "include/cef_drag_data.h"
 
+#if CEF_API_ADDED(CEF_EXPERIMENTAL)
+#define CEF_ACCELERATED_FRAME_LEASE_API 1
+///
+/// A lease on one accelerated off-screen rendering frame. The resource in the
+/// CefAcceleratedPaintInfo delivered with this object remains owned by the
+/// client until ReleaseFrame() is called or the last reference is released.
+///
+/// The methods of this class may be called on any thread.
+///
+/*--cef(source=library,added=experimental)--*/
+class CefAcceleratedFrame : public virtual CefBaseRefCounted {
+ public:
+  ///
+  /// Returns the process-local identity of this delivered frame.
+  ///
+  /*--cef()--*/
+  virtual uint64_t GetFrameId() = 0;
+
+  ///
+  /// Release the frame back to the Chromium capture pool. This method is
+  /// idempotent. The shared resource must not be accessed after this call.
+  ///
+  /*--cef()--*/
+  virtual void ReleaseFrame() = 0;
+};
+#endif
+
 ///
 /// Implement this interface to handle events when window rendering is disabled.
 /// The methods of this class will be called on the UI thread.
@@ -171,6 +198,29 @@ class CefRenderHandler : public virtual CefBaseRefCounted {
                                   PaintElementType type,
                                   const RectList& dirtyRects,
                                   const CefAcceleratedPaintInfo& info) {}
+
+#if CEF_API_ADDED(CEF_EXPERIMENTAL)
+  ///
+  /// Called when an element has been rendered to a shared texture and a
+  /// retainable |frame| lease is available. |info| has the same meaning as in
+  /// OnAcceleratedPaint. Return true to accept the frame and retain |frame|
+  /// until all client GPU work that accesses the shared resource has
+  /// completed. Return false to reject the lease and invoke the legacy
+  /// OnAcceleratedPaint callback instead.
+  ///
+  /// The Chromium copy into the shared resource has completed before this
+  /// callback runs. ReleaseFrame() may be called on any thread.
+  ///
+  /*--cef(added=experimental)--*/
+  virtual bool OnAcceleratedFrame(
+      CefRefPtr<CefBrowser> browser,
+      PaintElementType type,
+      const RectList& dirtyRects,
+      const CefAcceleratedPaintInfo& info,
+      CefRefPtr<CefAcceleratedFrame> frame) {
+    return false;
+  }
+#endif
 
   ///
   /// Called to retrieve the size of the touch handle for the specified

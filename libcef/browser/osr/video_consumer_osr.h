@@ -5,11 +5,13 @@
 
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr.h"
+#include "base/memory/scoped_refptr.h"
 #include "base/timer/timer.h"
 #include "components/viz/host/client_frame_sink_video_capturer.h"
 #include "media/capture/mojom/video_capture_types.mojom.h"
 
 class CefRenderWidgetHostViewOSR;
+class CefAcceleratedFrameLeaseAdmission;
 
 class CefVideoConsumerOSR : public viz::mojom::FrameSinkVideoConsumer {
  public:
@@ -47,6 +49,7 @@ class CefVideoConsumerOSR : public viz::mojom::FrameSinkVideoConsumer {
 
   const raw_ptr<CefRenderWidgetHostViewOSR> view_;
   std::unique_ptr<viz::ClientFrameSinkVideoCapturer> video_capturer_;
+  scoped_refptr<CefAcceleratedFrameLeaseAdmission> frame_lease_admission_;
 
   gfx::Size size_in_pixels_;
   std::optional<gfx::Rect> bounds_in_pixels_;
