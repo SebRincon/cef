@@ -4,6 +4,7 @@
 
 #include "cef/libcef/browser/osr/video_consumer_osr.h"
 
+#include "base/functional/bind.h"
 #include "cef/libcef/browser/osr/render_widget_host_view_osr.h"
 #include "media/base/video_frame_metadata.h"
 #include "media/capture/mojom/video_capture_buffer.mojom.h"
@@ -47,6 +48,7 @@ CefVideoConsumerOSR::CefVideoConsumerOSR(CefRenderWidgetHostViewOSR* view,
 CefVideoConsumerOSR::~CefVideoConsumerOSR() = default;
 
 void CefVideoConsumerOSR::SetActive(bool active) {
+  capturer_active_ = active;
   if (active) {
     video_capturer_->Start(
         this,
@@ -59,6 +61,7 @@ void CefVideoConsumerOSR::SetActive(bool active) {
 }
 
 void CefVideoConsumerOSR::SetFrameRate(base::TimeDelta frame_rate) {
+  frame_rate_ = frame_rate;
   video_capturer_->SetMinCapturePeriod(frame_rate);
 }
 
@@ -70,6 +73,47 @@ void CefVideoConsumerOSR::SizeChanged(const gfx::Size& size_in_pixels) {
 
   // Capture resolution will be held constant.
   video_capturer_->SetResolutionConstraints(size_in_pixels, size_in_pixels,
+                                            true /* use_fixed_aspect_ratio */);
+  pending_size_in_pixels_ = size_in_pixels;
+
+  // Debounce recreates so rapid resize churn settles before minting a fresh
+  // capturer (and thus a fresh frame pool).
+  size_settle_timer_.Start(
+      FROM_HERE, base::Milliseconds(150),
+      base::BindOnce(&CefVideoConsumerOSR::RecreateCapturer,
+                     base::Unretained(this)));
+}
+
+// Resize churn can leave pooled mappable shared-image frames whose layout
+// stride mismatches the IOSurface pitch. Recreating the capturer is the only
+// way to guarantee a fresh pool (and thus avoid full-frame diagonal shear on
+// the consumer).
+void CefVideoConsumerOSR::RecreateCapturer() {
+  ++capturer_generation_;
+  if (capturer_active_) {
+    video_capturer_->Stop();
+  }
+  video_capturer_ = view_->CreateVideoCapturer();
+  ApplyCapturerConfig();
+  if (capturer_active_) {
+    video_capturer_->Start(
+        this,
+        use_shared_texture_
+            ? viz::mojom::BufferFormatPreference::kPreferMappableSharedImage
+            : viz::mojom::BufferFormatPreference::kDefault);
+    video_capturer_->RequestRefreshFrame();
+  }
+}
+
+void CefVideoConsumerOSR::ApplyCapturerConfig() {
+  video_capturer_->SetFormat(media::PIXEL_FORMAT_ARGB);
+  video_capturer_->SetAnimationFpsLockIn(false, 0.0);
+  video_capturer_->SetAutoThrottlingEnabled(false);
+  video_capturer_->SetMinSizeChangePeriod(base::TimeDelta());
+  if (!frame_rate_.is_zero()) {
+    video_capturer_->SetMinCapturePeriod(frame_rate_);
+  }
+  video_capturer_->SetResolutionConstraints(size_in_pixels_, size_in_pixels_,
                                             true /* use_fixed_aspect_ratio */);
 }
 
